@@ -708,8 +708,12 @@ impl Registrar {
             let mut watches = self.watches.lock().unwrap();
             let pending_deleted = pending.was_deleted();
             drop(pending);
-            if started == Started::Registered && pending_deleted {
-                orphaned.push(orphan_watch(path, &real_root, recursive, &excludes));
+            if pending_deleted && matches!(started, Started::Registered | Started::Covered) {
+                if started == Started::Registered {
+                    orphaned.push(orphan_watch(path, &real_root, recursive, &excludes));
+                } else if let Some(prev) = discarded.take() {
+                    orphaned.push(prev);
+                }
                 drop(watches);
                 real_root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
                 if recursive {
@@ -807,8 +811,12 @@ impl Registrar {
                     // One whose path is gone meanwhile is suspended, as parcelWatcher.ts `removeDuplicateRequests` and
                     // nodejsWatcherLib.ts `watch` suspend a request they cannot stat.
                     Some(watch) if !watch.registered => {
-                        if started == Started::Registered && pending_deleted {
-                            orphaned.push(orphan_watch(&root, &real_root, is_recursive, &excludes));
+                        if pending_deleted && matches!(started, Started::Registered | Started::Covered) {
+                            if started == Started::Registered {
+                                orphaned.push(orphan_watch(&root, &real_root, is_recursive, &excludes));
+                            } else if let Some(prev) = discarded.take() {
+                                orphaned.push(prev);
+                            }
                             drop(watches);
                             real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
                             continue;
@@ -1024,8 +1032,12 @@ fn resume_appeared(polled: &Polled) -> bool {
             drop(pending);
             match locked.get_mut(&id) {
                 Some(watch) if watch.suspended => {
-                    if started == Started::Registered && pending_deleted {
-                        orphaned.push(orphan_watch(&root, &real_root, recursive, &excludes));
+                    if pending_deleted && matches!(started, Started::Registered | Started::Covered) {
+                        if started == Started::Registered {
+                            orphaned.push(orphan_watch(&root, &real_root, recursive, &excludes));
+                        } else if let Some(prev) = discarded.take() {
+                            orphaned.push(prev);
+                        }
                         drop(locked);
                         real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
                         if recursive && watches.lock().unwrap().get(&id).is_some_and(|watch| watch.suspended) {
@@ -1656,8 +1668,12 @@ fn restart_entries(
             drop(pending);
             match locked.get_mut(&id) {
                 Some(_) => {
-                    if started == Started::Registered && pending_deleted {
-                        orphaned.push(orphan_watch(&root, &real_root, recursive, &excludes));
+                    if pending_deleted && matches!(started, Started::Registered | Started::Covered) {
+                        if started == Started::Registered {
+                            orphaned.push(orphan_watch(&root, &real_root, recursive, &excludes));
+                        } else if let Some(prev) = discarded.take() {
+                            orphaned.push(prev);
+                        }
                         drop(locked);
                         real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
                         if recursive && watches.lock().unwrap().contains_key(&id) {
@@ -3335,18 +3351,25 @@ mod tests {
         std::fs::remove_dir_all(&pending_root).unwrap();
         let (sender, receiver) = channel();
         let (watches, on_changes, polled) = (&watcher.watches, &watcher.on_changes, watcher.registrar().polled());
-        std::thread::scope(|scope| {
+        let marked_deleted = std::thread::scope(|scope| {
             let delivery = scope.spawn(move || deliver_batches(&receiver, watches, on_changes, &polled));
             sender.send(Change { path: pending_root.clone(), kind: ChangeType::Deleted }).unwrap();
             let deadline = Instant::now() + Duration::from_secs(3);
-            while !watcher.errors.lock().unwrap().pending_registrations.iter().any(|pending| pending.root == pending_root && pending.deleted) {
-                assert!(Instant::now() < deadline, "delivery did not mark the pending root deleted");
+            let mut marked = false;
+            while Instant::now() < deadline {
+                if watcher.errors.lock().unwrap().pending_registrations.iter().any(|pending| pending.root == pending_root && pending.deleted) {
+                    marked = true;
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(10));
             }
             drop(sender);
+            // Release registration before joining delivery so a startup-lock regression fails cleanly instead of hanging.
+            drop(release_tx);
             delivery.join().unwrap();
+            marked
         });
-        drop(release_tx);
+        assert!(marked_deleted, "delivery did not mark the pending root deleted");
         watcher.flush();
         {
             let watches = watcher.watches.lock().unwrap();

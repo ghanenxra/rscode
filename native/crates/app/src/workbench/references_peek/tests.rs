@@ -157,7 +157,9 @@ fn closing_a_peek_from_another_group_removes_its_zone(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_multiline_reference_preview_stops_at_end_and_stays_on_one_line(cx: &mut TestAppContext) {
     let text = "impl Default for App {\n    fn default() -> Self {\n        App { open: true }\n    }\n} // end\n";
-    let (workbench, cx, _receiver, dir) = open(cx, "peek-multiline", text);
+    let (workbench, cx, receiver, dir) = open(cx, "peek-multiline", text);
+    run(&workbench, cx, "editor.action.revealDefinition");
+    answer(&receiver, "$provideDefinition", json!([link(&dir, 1, 1, 2), link(&dir, 2, 5, 7)]), cx);
     let location = Location::from_dto(&json!({
         "uri": exthost::scan::file_uri(&dir.join("a.txt")),
         "range": { "startLineNumber": 1, "startColumn": 1, "endLineNumber": 5, "endColumn": 2 },
@@ -171,7 +173,9 @@ fn a_multiline_reference_preview_stops_at_end_and_stays_on_one_line(cx: &mut Tes
 /// range produces an empty match without panicking.
 #[gpui::test]
 fn a_multiline_reference_preview_preserves_boundary_space_and_handles_reversed_range(cx: &mut TestAppContext) {
-    let (workbench, cx, _receiver, dir) = open(cx, "peek-boundary", "impl Foo {}\nimpl Bar {}\n");
+    let (workbench, cx, receiver, dir) = open(cx, "peek-boundary", "impl Foo {}\nimpl Bar {}\n");
+    run(&workbench, cx, "editor.action.revealDefinition");
+    answer(&receiver, "$provideDefinition", json!([link(&dir, 1, 1, 2), link(&dir, 2, 1, 2)]), cx);
     let at = |start_line: usize, end_line: usize| {
         Location::from_dto(&json!({
             "uri": exthost::scan::file_uri(&dir.join("a.txt")),

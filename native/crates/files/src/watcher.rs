@@ -378,6 +378,87 @@ struct ErrorReport {
     /// Bumped whenever `Handler::restart` swaps backends or `unwatch_folders` removes paths, so an unlocked `start`
     /// retries before committing a stale registration.
     registration_epoch: u64,
+    next_pending_id: u64,
+    /// In-flight registrations outside `watches`, marked deleted by `deliver_batches` without probing disk.
+    pending_registrations: Vec<PendingRegistration>,
+}
+
+struct PendingRegistration {
+    id: u64,
+    root: PathBuf,
+    real_root: PathBuf,
+    deleted: bool,
+}
+
+struct PendingGuard<'a> {
+    errors: &'a Errors,
+    id: u64,
+}
+
+impl<'a> PendingGuard<'a> {
+    fn start(errors: &'a Errors, root: &Path, real_root: &Path) -> Self {
+        let mut report = errors.lock().unwrap();
+        report.next_pending_id += 1;
+        let id = report.next_pending_id;
+        report.pending_registrations.push(PendingRegistration {
+            id,
+            root: root.to_path_buf(),
+            real_root: real_root.to_path_buf(),
+            deleted: false,
+        });
+        Self { errors, id }
+    }
+
+    fn was_deleted(&self) -> bool {
+        self.errors.lock().unwrap().pending_registrations.iter().any(|pending| pending.id == self.id && pending.deleted)
+    }
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.errors.lock().unwrap().pending_registrations.retain(|pending| pending.id != self.id);
+    }
+}
+
+fn mark_pending_deleted(errors: &Errors, path: &Path) {
+    let mut report = errors.lock().unwrap();
+    for pending in &mut report.pending_registrations {
+        if pending.root == path || pending.real_root == path {
+            pending.deleted = true;
+        }
+    }
+}
+
+fn orphan_watch(root: &Path, real_root: &Path, recursive: bool, excludes: &[Glob]) -> Watch {
+    Watch {
+        root: root.to_path_buf(),
+        real_root: real_root.to_path_buf(),
+        recursive,
+        excludes: excludes.to_vec(),
+        patterns: Vec::new(),
+        registered: false,
+        suspended: false,
+        missing: false,
+        cut_short: Arc::default(),
+    }
+}
+
+fn lock_watches_and_backend<'a>(
+    watches: &'a Mutex<HashMap<u64, Watch>>,
+    fs_events: &'a Mutex<Backend>,
+) -> (std::sync::MutexGuard<'a, HashMap<u64, Watch>>, std::sync::MutexGuard<'a, Backend>) {
+    loop {
+        let locked = watches.lock().unwrap();
+        // Never block on `fs_events` while holding `watches`: delivery for unrelated watches would stall.
+        match fs_events.try_lock() {
+            Ok(backend) => return (locked, backend),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                drop(locked);
+                drop(fs_events.lock().unwrap());
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => panic!("{poisoned}"),
+        }
+    }
 }
 
 /// A walk of `watch_folders`: a change in a folder it has not reached stays unheard, so `folder_watch` is `None` until
@@ -608,7 +689,7 @@ impl Registrar {
         // What is below an excluded path too, as parcel's ignore: the watch of a link can report a change there.
         let below = excludes.iter().map(|pattern| pattern.trim_end_matches('/')).filter(|pattern| !pattern.is_empty() && !pattern.ends_with("/**")).map(|pattern| format!("{pattern}/**"));
         let excludes: Vec<Glob> = excludes.iter().cloned().chain(below).map(|pattern| glob::parse(&pattern, glob::Options { ignore_case: !cfg!(target_os = "linux"), ..glob::Options::default() })).collect();
-        let real_root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut real_root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let _starting = self.starting.lock().unwrap();
         // Every recursive watch, before notify watches: a covered or suspended one may be registered later.
         if recursive {
@@ -617,16 +698,28 @@ impl Registrar {
         let mut orphaned = Vec::new();
         let mut discarded: Option<Watch> = None;
         let started = loop {
+            let pending = PendingGuard::start(&self.errors, path, &real_root);
             let (mut started, missing, epoch) = start_unlocked(&self.watches, &self.fs_events, path, &real_root, recursive, &excludes, &self.errors);
             let deleted_before_insert = started == Started::Registered && matches!(path.try_exists(), Ok(false));
             if deleted_before_insert {
-                orphaned.push(Watch { root: path.to_path_buf(), real_root: real_root.clone(), recursive, excludes: excludes.clone(), patterns: Vec::new(), registered: false, suspended: false, missing: false, cut_short: Arc::default() });
+                orphaned.push(orphan_watch(path, &real_root, recursive, &excludes));
                 started = Started::Suspended { missing: true };
             }
             let mut watches = self.watches.lock().unwrap();
+            let pending_deleted = pending.was_deleted();
+            drop(pending);
+            if started == Started::Registered && pending_deleted {
+                orphaned.push(orphan_watch(path, &real_root, recursive, &excludes));
+                drop(watches);
+                real_root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                if recursive {
+                    self.recursive_roots.lock().unwrap().insert(id, (path.to_path_buf(), real_root.clone()));
+                }
+                continue;
+            }
             if needs_retry(&watches, &self.errors, path, &real_root, started, missing, epoch) {
                 if started == Started::Registered {
-                    discarded = Some(Watch { root: path.to_path_buf(), real_root: real_root.clone(), recursive, excludes: excludes.clone(), patterns: Vec::new(), registered: false, suspended: false, missing: false, cut_short: Arc::default() });
+                    discarded = Some(orphan_watch(path, &real_root, recursive, &excludes));
                 }
                 continue;
             }
@@ -687,7 +780,7 @@ impl Registrar {
         let mut suspended = false;
         let mut started_ids = Vec::new();
         let mut orphaned = Vec::new();
-        for (id, root, real_root, is_recursive, excludes) in uncovered {
+        for (id, root, mut real_root, is_recursive, excludes) in uncovered {
             let mut discarded: Option<Watch> = None;
             loop {
                 let still_needed = {
@@ -700,15 +793,29 @@ impl Registrar {
                     }
                     break;
                 }
-                let (started, missing, epoch) = start_unlocked(&self.watches, &self.fs_events, &root, &real_root, is_recursive, &excludes, &self.errors);
+                let pending = PendingGuard::start(&self.errors, &root, &real_root);
+                let (mut started, missing, epoch) = start_unlocked(&self.watches, &self.fs_events, &root, &real_root, is_recursive, &excludes, &self.errors);
+                let deleted_before_insert = started == Started::Registered && matches!(root.try_exists(), Ok(false));
+                if deleted_before_insert {
+                    orphaned.push(orphan_watch(&root, &real_root, is_recursive, &excludes));
+                    started = Started::Suspended { missing: true };
+                }
                 let mut watches = self.watches.lock().unwrap();
+                let pending_deleted = pending.was_deleted();
+                drop(pending);
                 match watches.get_mut(&id) {
                     // One whose path is gone meanwhile is suspended, as parcelWatcher.ts `removeDuplicateRequests` and
                     // nodejsWatcherLib.ts `watch` suspend a request they cannot stat.
                     Some(watch) if !watch.registered => {
+                        if started == Started::Registered && pending_deleted {
+                            orphaned.push(orphan_watch(&root, &real_root, is_recursive, &excludes));
+                            drop(watches);
+                            real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                            continue;
+                        }
                         if needs_retry(&watches, &self.errors, &root, &real_root, started, missing, epoch) {
                             if started == Started::Registered {
-                                discarded = Some(Watch { root: root.clone(), real_root: real_root.clone(), recursive: is_recursive, excludes: excludes.clone(), patterns: Vec::new(), registered: false, suspended: false, missing: false, cut_short: Arc::default() });
+                                discarded = Some(orphan_watch(&root, &real_root, is_recursive, &excludes));
                             }
                             continue;
                         }
@@ -717,7 +824,11 @@ impl Registrar {
                         {
                             orphaned.push(prev);
                         }
+                        if is_recursive {
+                            self.recursive_roots.lock().unwrap().insert(id, (root.clone(), real_root.clone()));
+                        }
                         let watch = watches.get_mut(&id).expect("checked above");
+                        watch.real_root = real_root;
                         watch.set(started);
                         suspended |= started.is_suspended();
                         started_ids.push(id);
@@ -728,7 +839,7 @@ impl Registrar {
                         }
                     }
                     None if started == Started::Registered => {
-                        orphaned.push(Watch { root, real_root, recursive: is_recursive, excludes, patterns: Vec::new(), registered: false, suspended: false, missing: false, cut_short: Arc::default() });
+                        orphaned.push(orphan_watch(&root, &real_root, is_recursive, &excludes));
                     }
                     None => {
                         if let Some(prev) = discarded.take() {
@@ -890,7 +1001,7 @@ fn resume_appeared(polled: &Polled) -> bool {
         let Some((root, recursive, excludes)) = watches.lock().unwrap().get(&id).filter(|watch| watch.suspended).map(|watch| (watch.root.clone(), watch.recursive, watch.excludes.clone())) else {
             continue;
         };
-        let real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let mut real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
         if recursive {
             let locked = watches.lock().unwrap();
             if locked.get(&id).is_some_and(|watch| watch.suspended) {
@@ -901,13 +1012,30 @@ fn resume_appeared(polled: &Polled) -> bool {
         }
         let mut discarded: Option<Watch> = None;
         loop {
-            let (started, missing, epoch) = start_unlocked(&watches, &fs_events, &root, &real_root, recursive, &excludes, &errors);
+            let pending = PendingGuard::start(&errors, &root, &real_root);
+            let (mut started, missing, epoch) = start_unlocked(&watches, &fs_events, &root, &real_root, recursive, &excludes, &errors);
+            let deleted_before_insert = started == Started::Registered && matches!(root.try_exists(), Ok(false));
+            if deleted_before_insert {
+                orphaned.push(orphan_watch(&root, &real_root, recursive, &excludes));
+                started = Started::Suspended { missing: true };
+            }
             let mut locked = watches.lock().unwrap();
+            let pending_deleted = pending.was_deleted();
+            drop(pending);
             match locked.get_mut(&id) {
                 Some(watch) if watch.suspended => {
+                    if started == Started::Registered && pending_deleted {
+                        orphaned.push(orphan_watch(&root, &real_root, recursive, &excludes));
+                        drop(locked);
+                        real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                        if recursive && watches.lock().unwrap().get(&id).is_some_and(|watch| watch.suspended) {
+                            recursive_roots.lock().unwrap().insert(id, (root.clone(), real_root.clone()));
+                        }
+                        continue;
+                    }
                     if needs_retry(&locked, &errors, &root, &real_root, started, missing, epoch) {
                         if started == Started::Registered {
-                            discarded = Some(Watch { root: root.clone(), real_root: real_root.clone(), recursive, excludes: excludes.clone(), patterns: Vec::new(), registered: false, suspended: false, missing: false, cut_short: Arc::default() });
+                            discarded = Some(orphan_watch(&root, &real_root, recursive, &excludes));
                         }
                         continue;
                     }
@@ -923,10 +1051,12 @@ fn resume_appeared(polled: &Polled) -> bool {
                     watch.real_root = real_root;
                     watch.set(started);
                     restored_coverage |= started == Started::Registered && is_recursive;
-                    if started != Started::Covered || !covered_by_recursive(&locked, &root) {
-                        added.push(Change { path: root, kind: ChangeType::Added });
+                    if started != (Started::Suspended { missing: true }) {
+                        if started != Started::Covered || !covered_by_recursive(&locked, &root) {
+                            added.push(Change { path: root, kind: ChangeType::Added });
+                        }
+                        restarted.push(id);
                     }
-                    restarted.push(id);
                 }
                 Some(_) => {
                     if let Some(prev) = discarded.take() {
@@ -937,7 +1067,7 @@ fn resume_appeared(polled: &Polled) -> bool {
                     if recursive {
                         recursive_roots.lock().unwrap().remove(&id);
                     }
-                    orphaned.push(Watch { root, real_root, recursive, excludes, patterns: Vec::new(), registered: false, suspended: false, missing: false, cut_short: Arc::default() });
+                    orphaned.push(orphan_watch(&root, &real_root, recursive, &excludes));
                 }
                 None => {
                     if let Some(prev) = discarded.take() {
@@ -968,6 +1098,7 @@ fn resume_appeared(polled: &Polled) -> bool {
 }
 
 /// Starts a watch again with its path resolved again: baseWatcher.ts `resumeWatchRequest`, and watcher.ts `restart`.
+#[cfg(all(test, target_os = "linux"))]
 fn restart_watch(fs_events: &mut Backend, watches: &mut HashMap<u64, Watch>, id: u64, errors: &Errors, recursive_roots: &RecursiveRoots) -> Started {
     let watch = &watches[&id];
     let (root, recursive, excludes) = (watch.root.clone(), watch.recursive, watch.excludes.clone());
@@ -1034,6 +1165,7 @@ impl Started {
 
 /// A request as parcelWatcher.ts and nodejsWatcherLib.ts start it; one that fails is suspended (baseWatcher.ts
 /// `onDidWatchFail`).
+#[cfg(all(test, target_os = "linux"))]
 fn start(fs_events: &mut Backend, watches: &HashMap<u64, Watch>, root: &Path, real_root: &Path, recursive: bool, excludes: &[Glob], errors: &Errors) -> Started {
     start_with(
         root,
@@ -1250,24 +1382,40 @@ fn unwatch_folders(watches: &Mutex<HashMap<u64, Watch>>, fs_events: &Mutex<Backe
         folders.extend(watched.into_iter().map(|watched| watched.path).filter(|path| *path != removed.root && path.starts_with(&removed.root)));
     }
     while !folders.is_empty() {
-        let mut batch = folders.split_off(folders.len().saturating_sub(FOLDER_BATCH));
-        let mut fs_events = {
+        let candidate = folders.split_off(folders.len().saturating_sub(FOLDER_BATCH));
+        // By the real path: another walk has not entered this one's root through a symbolic link.
+        let real = |path: &Path| path.strip_prefix(&removed.root).map_or_else(|_| path.into(), |below| removed.real_root.join(below));
+        let walked = |watch: &Watch, path: &Path| {
+            // A watch registered again at `removed.root` (a recreated symlink) owns `path` directly, not via `removed.real_root`.
+            let candidate = if watch.root == removed.root { path.to_path_buf() } else { real(path) };
+            one_folder_at_a_time(watch.recursive, &watch.excludes) && watch.covers_folder(&candidate).as_deref() == Some(path) && watch.reaches(&candidate)
+        };
+        let pending = loop {
             let watches = watches.lock().unwrap();
-            // By the real path: another walk has not entered this one's root through a symbolic link.
-            let real = |path: &Path| path.strip_prefix(&removed.root).map_or_else(|_| path.into(), |below| removed.real_root.join(below));
-            let walked = |watch: &Watch, path: &Path| {
-                // A watch registered again at `removed.root` (a recreated symlink) owns `path` directly, not via `removed.real_root`.
-                let candidate = if watch.root == removed.root { path.to_path_buf() } else { real(path) };
-                one_folder_at_a_time(watch.recursive, &watch.excludes) && watch.covers_folder(&candidate).as_deref() == Some(path) && watch.reaches(&candidate)
-            };
-            batch.retain(|path| !watches.values().any(|watch| watch.registered && (watch.root == *path || walked(watch, path))));
-            // Locked before `watches` is released, so that a watch started meanwhile adds its folders after this batch.
-            let backend = fs_events.lock().unwrap();
-            if !batch.is_empty() {
-                // Advance before releasing `watches` so an in-flight start detects cleanup and retries before committing.
-                errors.lock().unwrap().registration_epoch += 1;
+            let needed: Vec<PathBuf> = candidate
+                .iter()
+                .filter(|path| !watches.values().any(|watch| watch.registered && (watch.root == **path || walked(watch, path))))
+                .cloned()
+                .collect();
+            if needed.is_empty() {
+                break None;
             }
-            backend
+            // Never block on `fs_events` while holding `watches`: delivery for unrelated watches would stall.
+            match fs_events.try_lock() {
+                Ok(backend) => {
+                    // Advance before releasing `watches` so an in-flight start detects cleanup and retries before committing.
+                    errors.lock().unwrap().registration_epoch += 1;
+                    break Some((needed, backend));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    drop(watches);
+                    drop(fs_events.lock().unwrap());
+                }
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => panic!("{poisoned}"),
+            }
+        };
+        let Some((batch, mut fs_events)) = pending else {
+            continue;
         };
         let mut ops: Vec<PathOp> = batch.into_iter().map(PathOp::unwatch).collect();
         // A folder deleted meanwhile has no watch left.
@@ -1415,8 +1563,8 @@ impl Handler {
         // the inotify instance the failed one holds. notify's drop only asks its thread to stop, so no lock waits. No
         // watch is registered meanwhile, so none is taken as covered by the failed one.
         {
-            let mut watches = watches.lock().unwrap();
-            drop(std::mem::replace(&mut *fs_events.lock().unwrap(), Box::new(notify::NullWatcher)));
+            let (mut watches, mut backend) = lock_watches_and_backend(&watches, &fs_events);
+            drop(std::mem::replace(&mut *backend, Box::new(notify::NullWatcher)));
             self.errors.lock().unwrap().registration_epoch += 1;
             for watch in watches.values_mut() {
                 watch.registered = false;
@@ -1435,24 +1583,29 @@ impl Handler {
                 }
             }
         };
-        let mut locked = watches.lock().unwrap();
-        let mut backend = fs_events.lock().unwrap();
-        *backend = next;
-        self.errors.lock().unwrap().registration_epoch += 1;
-        // Also those started against the `NullWatcher` meanwhile.
-        for watch in locked.values_mut() {
-            watch.registered = false;
-        }
-        let mut ids: Vec<u64> = locked.keys().copied().collect();
-        ids.sort_by_key(|id| locked[id].real_root.as_os_str().len());
-        let mut suspended = false;
-        for &id in &ids {
-            suspended |= restart_watch(&mut backend, &mut locked, id, &self.errors, &self.recursive_roots).is_suspended();
-        }
-        drop(backend);
-        drop(locked);
+        let snapshot: Vec<(u64, PathBuf, bool, Vec<Glob>)> = {
+            let (mut locked, mut backend) = lock_watches_and_backend(&watches, &fs_events);
+            *backend = next;
+            self.errors.lock().unwrap().registration_epoch += 1;
+            // Also those started against the `NullWatcher` meanwhile.
+            for watch in locked.values_mut() {
+                watch.registered = false;
+            }
+            let mut ids: Vec<u64> = locked.keys().copied().collect();
+            ids.sort_by_key(|id| locked[id].real_root.as_os_str().len());
+            ids.into_iter()
+                .map(|id| {
+                    let watch = &locked[&id];
+                    (id, watch.root.clone(), watch.recursive, watch.excludes.clone())
+                })
+                .collect()
+        };
+        let (restarted_ids, orphaned, suspended) = restart_entries(&watches, &fs_events, &self.errors, &self.recursive_roots, snapshot);
         drop(_starting);
-        for id in ids {
+        for watch in &orphaned {
+            unwatch_folders(&watches, &fs_events, &self.errors, watch);
+        }
+        for id in restarted_ids {
             watch_folders(&watches, &fs_events, &self.errors, id, None);
         }
         polled.coverage_changed(false);
@@ -1462,6 +1615,92 @@ impl Handler {
             }
         }
     }
+}
+
+/// Registers a snapshot of watches without holding `watches` across metadata or backend I/O, reconciling epoch and
+/// pending-root deletions under `watches` and returning orphaned registrations for cleanup.
+fn restart_entries(
+    watches: &Mutex<HashMap<u64, Watch>>,
+    fs_events: &Mutex<Backend>,
+    errors: &Errors,
+    recursive_roots: &RecursiveRoots,
+    snapshot: Vec<(u64, PathBuf, bool, Vec<Glob>)>,
+) -> (Vec<u64>, Vec<Watch>, bool) {
+    let mut suspended = false;
+    let mut restarted_ids = Vec::new();
+    let mut orphaned = Vec::new();
+    for (id, root, recursive, excludes) in snapshot {
+        if !watches.lock().unwrap().contains_key(&id) {
+            continue;
+        }
+        let mut real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        if recursive {
+            let locked = watches.lock().unwrap();
+            if locked.contains_key(&id) {
+                recursive_roots.lock().unwrap().insert(id, (root.clone(), real_root.clone()));
+            } else {
+                continue;
+            }
+        }
+        let mut discarded: Option<Watch> = None;
+        loop {
+            let pending = PendingGuard::start(errors, &root, &real_root);
+            let (mut started, missing, epoch) = start_unlocked(watches, fs_events, &root, &real_root, recursive, &excludes, errors);
+            let deleted_before_insert = started == Started::Registered && matches!(root.try_exists(), Ok(false));
+            if deleted_before_insert {
+                orphaned.push(orphan_watch(&root, &real_root, recursive, &excludes));
+                started = Started::Suspended { missing: true };
+            }
+            let mut locked = watches.lock().unwrap();
+            let pending_deleted = pending.was_deleted();
+            drop(pending);
+            match locked.get_mut(&id) {
+                Some(_) => {
+                    if started == Started::Registered && pending_deleted {
+                        orphaned.push(orphan_watch(&root, &real_root, recursive, &excludes));
+                        drop(locked);
+                        real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+                        if recursive && watches.lock().unwrap().contains_key(&id) {
+                            recursive_roots.lock().unwrap().insert(id, (root.clone(), real_root.clone()));
+                        }
+                        continue;
+                    }
+                    if needs_retry(&locked, errors, &root, &real_root, started, missing, epoch) {
+                        if started == Started::Registered {
+                            discarded = Some(orphan_watch(&root, &real_root, recursive, &excludes));
+                        }
+                        continue;
+                    }
+                    if started != Started::Registered
+                        && let Some(prev) = discarded.take()
+                    {
+                        orphaned.push(prev);
+                    }
+                    if recursive {
+                        recursive_roots.lock().unwrap().insert(id, (root.clone(), real_root.clone()));
+                    }
+                    let watch = locked.get_mut(&id).expect("checked above");
+                    watch.real_root = real_root;
+                    watch.set(started);
+                    suspended |= started.is_suspended();
+                    restarted_ids.push(id);
+                }
+                None if started == Started::Registered => {
+                    if recursive {
+                        recursive_roots.lock().unwrap().remove(&id);
+                    }
+                    orphaned.push(orphan_watch(&root, &real_root, recursive, &excludes));
+                }
+                None => {
+                    if let Some(prev) = discarded.take() {
+                        orphaned.push(prev);
+                    }
+                }
+            }
+            break;
+        }
+    }
+    (restarted_ids, orphaned, suspended)
 }
 
 /// watcher.ts `canRestart`: not for an error of one request (it stays failed), nor for the system running out of
@@ -1544,6 +1783,11 @@ fn deliver_batches(receiver: &Receiver<Change>, watches: &Mutex<HashMap<u64, Wat
             // notify names a change below the link it was given; the watches of the target know it by its real path.
             let links: Vec<(PathBuf, PathBuf)> = watches.values().filter(|watch| watch.registered && watch.root != watch.real_root).map(|watch| (watch.root.clone(), watch.real_root.clone())).collect();
             for mut change in batch {
+                if change.kind == ChangeType::Deleted
+                    && let Some(errors) = polled.errors.upgrade()
+                {
+                    mark_pending_deleted(&errors, &change.path);
+                }
                 if suspend_deleted_root(&mut watches, &change.path, &polled.fs_events, &mut removed_links) {
                     deleted_roots.push(change.path.clone());
                 }
@@ -3062,6 +3306,151 @@ mod tests {
             delivered
         });
         watcher.flush();
+        drop(watcher);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(delivered, Ok(vec![Change { path: target, kind: ChangeType::Added }]));
+    }
+
+    /// rscode#1769: a root deleted while its registration is in flight is not committed as registered when delivery
+    /// consumes the deletion before the lock is reacquired, and recovers once recreated.
+    #[test]
+    fn a_deleted_pending_root_is_suspended_and_recovers_after_recreation() {
+        let dir = std::env::temp_dir().join(format!("files-watch-pending-deleted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pending_root = dir.join("pending");
+        std::fs::create_dir_all(&pending_root).unwrap();
+        let mut watcher = Watcher::new(|_| {}).unwrap();
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        let blocked_path = pending_root.clone();
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| {
+            if op.as_path() == blocked_path {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            }
+            Ok(())
+        }));
+        watcher.queue_watch(1, pending_root.clone(), true, Vec::new());
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        std::fs::remove_dir_all(&pending_root).unwrap();
+        let (sender, receiver) = channel();
+        let (watches, on_changes, polled) = (&watcher.watches, &watcher.on_changes, watcher.registrar().polled());
+        std::thread::scope(|scope| {
+            let delivery = scope.spawn(move || deliver_batches(&receiver, watches, on_changes, &polled));
+            sender.send(Change { path: pending_root.clone(), kind: ChangeType::Deleted }).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !watcher.errors.lock().unwrap().pending_registrations.iter().any(|pending| pending.root == pending_root && pending.deleted) {
+                assert!(Instant::now() < deadline, "delivery did not mark the pending root deleted");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            drop(sender);
+            delivery.join().unwrap();
+        });
+        drop(release_tx);
+        watcher.flush();
+        {
+            let watches = watcher.watches.lock().unwrap();
+            let watch = &watches[&1];
+            assert!(!watch.registered && watch.suspended && watch.missing);
+        }
+        std::fs::create_dir_all(&pending_root).unwrap();
+        resume_appeared(&watcher.registrar().polled());
+        let watch = watcher.watches.lock().unwrap()[&1].clone();
+        drop(watcher);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(watch.registered && !watch.suspended && !watch.missing);
+    }
+
+    /// rscode#1769: `unwatch_folders` does not hold `watches` while waiting for another registration on `fs_events`,
+    /// so delivery for an unrelated watch keeps flowing.
+    #[test]
+    fn a_change_is_delivered_while_unwatch_waits_for_registration() {
+        let dir = std::env::temp_dir().join(format!("files-watch-unwatch-unlocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (watched, removed, blocked) = (dir.join("watched"), dir.join("removed"), dir.join("blocked"));
+        for path in [&watched, &removed, &blocked] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        let (changes_tx, changes_rx) = channel();
+        let mut watcher = Watcher::new(move |batch| drop(changes_tx.send(batch))).unwrap();
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        let blocked_path = blocked.clone();
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| {
+            if op.as_path() == blocked_path {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            }
+            Ok(())
+        }));
+        watcher.watch(1, &watched, true, &[]).unwrap();
+        watcher.watch(2, &removed, true, &[]).unwrap();
+        let removed_watch = watcher.watches.lock().unwrap().remove(&2).unwrap();
+        watcher.queue_watch(3, blocked, true, Vec::new());
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let target = watched.join("a.txt");
+        let (sender, receiver) = channel();
+        let (watches, fs_events, errors, on_changes, polled) = (&watcher.watches, &watcher.fs_events, &watcher.errors, &watcher.on_changes, watcher.registrar().polled());
+        let delivered = std::thread::scope(|scope| {
+            let cleanup = scope.spawn(move || unwatch_folders(watches, fs_events, errors, &removed_watch));
+            std::thread::sleep(Duration::from_millis(50));
+            scope.spawn(move || deliver_batches(&receiver, watches, on_changes, &polled));
+            sender.send(Change { path: target.clone(), kind: ChangeType::Added }).unwrap();
+            let delivered = changes_rx.recv_timeout(Duration::from_secs(3));
+            drop(sender);
+            drop(release_tx);
+            cleanup.join().unwrap();
+            delivered
+        });
+        watcher.flush();
+        drop(watcher);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(delivered, Ok(vec![Change { path: target, kind: ChangeType::Added }]));
+    }
+
+    /// rscode#1769: `restart_entries` registers outside `watches`, so delivery for another watch proceeds while a
+    /// restarted watch blocks in backend registration.
+    #[test]
+    fn a_change_is_delivered_while_restart_waits_for_registration() {
+        let dir = std::env::temp_dir().join(format!("files-watch-restart-unlocked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (watched, blocked) = (dir.join("watched"), dir.join("blocked"));
+        std::fs::create_dir_all(&watched).unwrap();
+        std::fs::create_dir_all(&blocked).unwrap();
+        let (changes_tx, changes_rx) = channel();
+        let mut watcher = Watcher::new(move |batch| drop(changes_tx.send(batch))).unwrap();
+        let block_next = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        let blocked_path = blocked.clone();
+        let should_block = block_next.clone();
+        *watcher.fs_events.lock().unwrap() = Box::new(StubBackend(move |op: &PathOp| {
+            if op.as_path() == blocked_path && should_block.load(Ordering::SeqCst) {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            }
+            Ok(())
+        }));
+        watcher.watch(1, &watched, true, &[]).unwrap();
+        watcher.watch(2, &blocked, true, &[]).unwrap();
+        watcher.watches.lock().unwrap().get_mut(&2).unwrap().registered = false;
+        block_next.store(true, Ordering::SeqCst);
+        let snapshot = vec![(2, blocked, true, Vec::new())];
+        let target = watched.join("a.txt");
+        let (sender, receiver) = channel();
+        let (watches, fs_events, errors, recursive_roots, on_changes, polled) =
+            (&watcher.watches, &watcher.fs_events, &watcher.errors, &watcher.recursive_roots, &watcher.on_changes, watcher.registrar().polled());
+        let delivered = std::thread::scope(|scope| {
+            let restart = scope.spawn(move || restart_entries(watches, fs_events, errors, recursive_roots, snapshot));
+            entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            scope.spawn(move || deliver_batches(&receiver, watches, on_changes, &polled));
+            sender.send(Change { path: target.clone(), kind: ChangeType::Added }).unwrap();
+            let delivered = changes_rx.recv_timeout(Duration::from_secs(3));
+            drop(sender);
+            drop(release_tx);
+            let _ = restart.join().unwrap();
+            delivered
+        });
         drop(watcher);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(delivered, Ok(vec![Change { path: target, kind: ChangeType::Added }]));

@@ -381,6 +381,37 @@ struct ErrorReport {
     next_pending_id: u64,
     /// In-flight registrations outside `watches`, marked deleted by `deliver_batches` without probing disk.
     pending_registrations: Vec<PendingRegistration>,
+    next_deferred_id: u64,
+    /// Deferred created-folder `Added` events awaiting `watch_created_folder`; cleared if deleted before publish.
+    deferred_created: Vec<(u64, Vec<DeferredCreated>)>,
+}
+
+struct DeferredCreated {
+    raw_path: PathBuf,
+    change: Change,
+}
+
+fn register_deferred_created(errors: &Errors, entries: Vec<DeferredCreated>) -> u64 {
+    let mut report = errors.lock().unwrap();
+    report.next_deferred_id += 1;
+    let id = report.next_deferred_id;
+    report.deferred_created.push((id, entries));
+    id
+}
+
+fn cancel_deferred_created(errors: &Errors, path: &Path) {
+    let mut report = errors.lock().unwrap();
+    for (_, entries) in &mut report.deferred_created {
+        entries.retain(|entry| !entry.raw_path.starts_with(path) && !entry.change.path.starts_with(path));
+    }
+}
+
+fn take_deferred_created(errors: &Errors, id: u64) -> Vec<Change> {
+    let mut report = errors.lock().unwrap();
+    if let Some(pos) = report.deferred_created.iter().position(|(entry_id, _)| *entry_id == id) {
+        return report.deferred_created.swap_remove(pos).1.into_iter().map(|entry| entry.change).collect();
+    }
+    Vec::new()
 }
 
 struct PendingRegistration {
@@ -1488,9 +1519,10 @@ fn unwatch_folders_with_hook(
             one_folder_at_a_time(watch.recursive, &watch.excludes) && watch.covers_folder(&candidate).as_deref() == Some(path) && watch.reaches(&candidate)
         };
         let inherited = |watch: &Watch, path: &Path| {
-            // An unfiltered recursive ancestor inherits recreated real subtrees via notify (inotify IN_CREATE);
-            // deferred cleanup must not remove that inherited watch while the ancestor still claims coverage.
-            same_path(&removed.root, &removed.real_root)
+            // Only Linux (inotify) inherits recreated real subtrees under an unfiltered recursive ancestor and
+            // removes child registrations with it; on Windows/macOS each registration must be unwatched separately.
+            cfg!(target_os = "linux")
+                && same_path(&removed.root, &removed.real_root)
                 && watch.delivers()
                 && !one_folder_at_a_time(watch.recursive, &watch.excludes)
                 && !same_path(path, &watch.root)
@@ -1882,20 +1914,21 @@ fn deliver_batches(receiver: &Receiver<Change>, watches: &Mutex<HashMap<u64, Wat
             }
         }
         let mut covered = Vec::new();
-        let mut deferred_added = Vec::new();
+        let mut deferred_added: Vec<DeferredCreated> = Vec::new();
         let mut deleted_roots: Vec<PathBuf> = Vec::new();
         let mut removed_links = Vec::new();
         let mut unwatch_roots = Vec::new();
         let mut created_folders = Vec::new();
+        let errors_ref = polled.errors.upgrade();
         {
             let mut watches = watches.lock().unwrap();
             // notify names a change below the link it was given; the watches of the target know it by its real path.
             let links: Vec<(PathBuf, PathBuf)> = watches.values().filter(|watch| watch.registered && watch.root != watch.real_root).map(|watch| (watch.root.clone(), watch.real_root.clone())).collect();
             for mut change in batch {
                 if change.kind == ChangeType::Deleted
-                    && let Some(errors) = polled.errors.upgrade()
+                    && let Some(errors) = &errors_ref
                 {
-                    mark_pending_deleted(&errors, &change.path);
+                    mark_pending_deleted(errors, &change.path);
                 }
                 if suspend_deleted_root(&mut watches, &change.path, &mut removed_links, &mut unwatch_roots) {
                     deleted_roots.push(change.path.clone());
@@ -1923,33 +1956,59 @@ fn deliver_batches(receiver: &Receiver<Change>, watches: &Mutex<HashMap<u64, Wat
                         }
                     }
                 }
+                if change.kind == ChangeType::Deleted {
+                    deferred_added.retain(|entry| !entry.raw_path.starts_with(&change.path) && !paths.iter().any(|path| entry.change.path.starts_with(path)));
+                    if let Some(errors) = &errors_ref {
+                        cancel_deferred_created(errors, &change.path);
+                        for path in &paths {
+                            cancel_deferred_created(errors, path);
+                        }
+                    }
+                }
                 // Defer a created folder's `Added` until the worker attaches its watch so consumers don't read it empty.
-                let target = if is_created_folder { &mut deferred_added } else { &mut covered };
-                target.extend(paths.into_iter().map(|path| Change { path, kind: change.kind }));
+                if is_created_folder {
+                    deferred_added.extend(paths.into_iter().map(|path| DeferredCreated {
+                        raw_path: change.path.clone(),
+                        change: Change { path, kind: change.kind },
+                    }));
+                } else {
+                    covered.extend(paths.into_iter().map(|path| Change { path, kind: change.kind }));
+                }
             }
         }
-        if !created_folders.is_empty()
-            && let Some(registrar) = polled.registrar()
-        {
-            let polled_created = polled.clone();
-            // Off the delivery thread so a contended backend or large folder walk cannot stall unrelated changes.
-            let started = std::thread::Builder::new().name("file-watcher-created".into()).spawn(move || {
-                let mut newly_cut_short = false;
-                for path in created_folders {
-                    newly_cut_short |= watch_created_folder(&registrar.watches, &registrar.fs_events, &path, &registrar.errors);
+        if !created_folders.is_empty() {
+            if let Some(registrar) = polled.registrar() {
+                let deferred_id = (!deferred_added.is_empty()).then(|| register_deferred_created(&registrar.errors, deferred_added));
+                let polled_created = polled.clone();
+                let worker_errors = registrar.errors.clone();
+                // Off the delivery thread so a contended backend or large folder walk cannot stall unrelated changes.
+                let started = std::thread::Builder::new().name("file-watcher-created".into()).spawn(move || {
+                    let mut newly_cut_short = false;
+                    for path in created_folders {
+                        newly_cut_short |= watch_created_folder(&registrar.watches, &registrar.fs_events, &path, &registrar.errors);
+                    }
+                    if newly_cut_short {
+                        polled_created.coverage_changed(false);
+                    }
+                    if let Some(id) = deferred_id {
+                        // Hold `on_changes` while draining so a concurrent `Deleted` cannot publish ahead of a surviving `Added`.
+                        let on_changes = registrar.on_changes.lock().unwrap();
+                        let deferred = coalesce(take_deferred_created(&registrar.errors, id));
+                        if !deferred.is_empty()
+                            && let Some(callback) = &*on_changes
+                        {
+                            callback(deferred);
+                        }
+                    }
+                });
+                if let Err(error) = started {
+                    eprintln!("[File Watcher] {error}");
+                    if let Some(id) = deferred_id {
+                        covered.extend(take_deferred_created(&worker_errors, id));
+                    }
                 }
-                if newly_cut_short {
-                    polled_created.coverage_changed(false);
-                }
-                let deferred = coalesce(deferred_added);
-                if !deferred.is_empty()
-                    && let Some(on_changes) = &*registrar.on_changes.lock().unwrap()
-                {
-                    on_changes(deferred);
-                }
-            });
-            if let Err(error) = started {
-                eprintln!("[File Watcher] {error}");
+            } else {
+                covered.extend(deferred_added.into_iter().map(|entry| entry.change));
             }
         }
         let needs_poll = !deleted_roots.is_empty();
@@ -3710,7 +3769,8 @@ mod tests {
         assert!(delivered.is_ok_and(|batch| batch.iter().any(|change| change.path == target && change.kind == ChangeType::Added)));
     }
 
-    /// rscode#1769: deferred root cleanup preserves an inherited watch under an unfiltered recursive ancestor.
+    /// rscode#1769: deferred root cleanup preserves an inherited watch under an unfiltered recursive ancestor on
+    /// Linux (inotify), and removes both child and ancestor registrations on Windows/macOS.
     #[test]
     fn deferred_cleanup_preserves_inherited_ancestor_watch() {
         let dir = std::env::temp_dir().join(format!("files-watch-inherited-cleanup-{}", std::process::id()));
@@ -3729,11 +3789,45 @@ mod tests {
         }));
         watcher.watch(1, &sub, true, &[]).unwrap();
         watcher.watch(2, &workspace, true, &[]).unwrap();
-        let removed = watcher.watches.lock().unwrap().remove(&1).unwrap();
-        unwatch_folders(&watcher.watches, &watcher.fs_events, &watcher.errors, &removed);
+        let removed_sub = watcher.watches.lock().unwrap().remove(&1).unwrap();
+        unwatch_folders(&watcher.watches, &watcher.fs_events, &watcher.errors, &removed_sub);
+        if cfg!(target_os = "linux") {
+            assert!(unwatched.lock().unwrap().is_empty(), "ancestor still covers sub on Linux: {:?}", *unwatched.lock().unwrap());
+        } else {
+            assert!(unwatched.lock().unwrap().contains(&sub), "child watch must be removed off Linux: {:?}", *unwatched.lock().unwrap());
+        }
+        let removed_workspace = watcher.watches.lock().unwrap().remove(&2).unwrap();
+        unwatch_folders(&watcher.watches, &watcher.fs_events, &watcher.errors, &removed_workspace);
+        assert!(unwatched.lock().unwrap().contains(&workspace), "ancestor watch must be removed: {:?}", *unwatched.lock().unwrap());
+        if !cfg!(target_os = "linux") {
+            assert_eq!(unwatched.lock().unwrap().len(), 2, "no backend registrations should remain: {:?}", *unwatched.lock().unwrap());
+        }
         drop(watcher);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(unwatched.lock().unwrap().is_empty(), "ancestor still covers sub: {:?}", *unwatched.lock().unwrap());
+    }
+
+    /// rscode#1769: deleting a folder (or its ancestor) cancels pending deferred `Added` events for it so a stale
+    /// `Added` cannot publish after `Deleted`, while siblings and later recreations still publish.
+    #[test]
+    fn deleting_a_folder_cancels_its_deferred_added_event() {
+        let errors = Errors::default();
+        let root = PathBuf::from("/workspace");
+        let (deleted, descendant, sibling) = (root.join("new"), root.join("new").join("child"), root.join("new2"));
+        let first_id = register_deferred_created(
+            &errors,
+            vec![
+                DeferredCreated { raw_path: deleted.clone(), change: Change { path: deleted.clone(), kind: ChangeType::Added } },
+                DeferredCreated { raw_path: descendant.clone(), change: Change { path: descendant, kind: ChangeType::Added } },
+                DeferredCreated { raw_path: sibling.clone(), change: Change { path: sibling.clone(), kind: ChangeType::Added } },
+            ],
+        );
+        cancel_deferred_created(&errors, &deleted);
+        let second_id = register_deferred_created(
+            &errors,
+            vec![DeferredCreated { raw_path: deleted.clone(), change: Change { path: deleted.clone(), kind: ChangeType::Added } }],
+        );
+        assert_eq!(take_deferred_created(&errors, first_id), vec![Change { path: sibling, kind: ChangeType::Added }]);
+        assert_eq!(take_deferred_created(&errors, second_id), vec![Change { path: deleted, kind: ChangeType::Added }]);
     }
 
     /// rscode#1769: under a filtered recursive watch on Linux, a created folder's `Added` event is deferred until
